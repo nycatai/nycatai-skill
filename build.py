@@ -22,7 +22,7 @@ import zipfile
 ROOT = pathlib.Path(__file__).resolve().parent
 SKILL = ROOT / 'skills' / 'nycatai'
 DIST = ROOT / 'dist'
-DEFAULT_INSTALL_URL = 'https://gitee.com/nycatai/nycatai-skill/raw/main/install.py'
+DEFAULT_INSTALL_URL = 'https://raw.githubusercontent.com/nycatai/nycatai-skill/main/install.py'
 # 固定时间戳：内容不变时安装包的校验值不变
 FIXED_TIME = (2026, 1, 1, 0, 0, 0)
 

@@ -1,4 +1,4 @@
-# 纽猫 NYCATAI 生图 Skill 安装脚本 __VERSION__
+# 纽猫 NYCATAI Skill 安装脚本 __VERSION__
 # 本文件由 build.py 生成，Skill 文件以 base64 内嵌在下方，不再另外下载。请勿手改。
 #
 # 一条命令安装（Windows 把 python3 换成 python）：
@@ -117,7 +117,7 @@ def main():
         except OSError as e:
             say(f'{label}：写入失败（{e}）')
     if done:
-        say(f'纽猫 NYCATAI 生图 Skill {VERSION} 已安装：')
+        say(f'纽猫 NYCATAI Skill {VERSION} 已安装：')
         for label, folder, existed in done:
             say(f'  - {label}：{folder}' + ('（已更新）' if existed else ''))
     for label, folder in skipped:

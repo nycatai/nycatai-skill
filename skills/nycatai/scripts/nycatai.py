@@ -39,7 +39,7 @@ import urllib.request
 import uuid
 import webbrowser
 
-VERSION = '0.3.0'
+VERSION = '0.3.1'
 DEFAULT_BASE = 'https://api.nycatai.com'
 PORTAL = 'https://nycatai.com'
 DEFAULT_MODEL = 'gpt-image-2.6-flare-1k'
@@ -224,6 +224,9 @@ def safe_text(text):
     return text[:200] if text.startswith(SAFE_PREFIXES) else ''
 
 
+GIFT_URL = f'{PORTAL}/redeem#activity'
+
+
 def friendly(err):
     if isinstance(err, NetError):
         return '连不上纽猫服务，请检查网络后再试。'
@@ -232,8 +235,8 @@ def friendly(err):
     if s == 401:
         return f'密钥无效、已停用或已过期。到 {PORTAL}/api-keys 检查，或运行 connect 换一把。'
     if 'quota' in both or '额度' in msg or '余额' in msg:
-        return (f'额度不足：账户余额或这把密钥的额度不够。到 {PORTAL}/redeem 兑换活动兑换码或充值，'
-                        f'或到 {PORTAL}/api-keys 调高这把密钥的额度。')
+        return (f'额度不足：账户余额或这把密钥的额度不够。新用户可以先到 {GIFT_URL} 领新人免费额度；'
+                f'也可以到 {PORTAL}/redeem 兑换活动兑换码或充值，或到 {PORTAL}/api-keys 调高这把密钥的额度。')
     if s == 429:
         return '请求太频繁，稍等一会儿再试。'
     if 'model_not_found' in both or 'no available' in both or '不可用' in msg:
@@ -369,7 +372,8 @@ def cmd_connect(args):
     else:
         say('  3. 在自己的终端里运行下面这条命令，粘贴后按回车（输入的内容不会显示）：')
         say('     ' + login_hint())
-    say('不要把密钥发到对话里。生图、视频、对话都从账户余额扣费，余额不足时到 ' + f'{PORTAL}/redeem 兑换或充值。')
+    say('不要把密钥发到对话里。生图、视频、对话都从账户余额扣费；新用户可以先到 '
+        f'{GIFT_URL} 领新人免费额度，之后余额不足时到 {PORTAL}/redeem 兑换或充值。')
 
     deadline = time.time() + max(args.wait, 0)
     while time.time() < deadline:
@@ -390,7 +394,8 @@ def cmd_signup(_args):
     say('3. 在自己的终端里运行下面这条命令，粘贴后按回车（输入的内容不会显示）：')
     say(f'   {login_hint()}')
     say('   也可以改为设置环境变量 NYCATAI_API_KEY。')
-    say(f'4. 生图、视频、对话都从账户余额扣费，价格见 {PORTAL}/models ；余额不足时到 {PORTAL}/redeem 「兑换与购买」兑换或充值。')
+    say(f'4. 新用户到 {GIFT_URL} 「新人福利」领免费体验额度，可以直接用来生图、生视频。')
+    say(f'5. 生图、视频、对话都从账户余额扣费，价格见 {PORTAL}/models ；余额不足时到 {PORTAL}/redeem 「兑换与购买」兑换或充值。')
     say()
     say('请不要把密钥贴到对话里。完成后告诉我“好了”，我会先检查密钥再继续。')
     return EXIT_OK

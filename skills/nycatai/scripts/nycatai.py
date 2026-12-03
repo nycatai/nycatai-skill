@@ -8,7 +8,7 @@
     nycatai.py logout                      删除保存的密钥
     nycatai.py check                       检查密钥能不能用、还剩多少额度
     nycatai.py models [--group 分组]        查看分组、型号和挂牌价（公开价目，不需要密钥）
-    nycatai.py image "提示词" [选项]        生图并保存到本地
+    nycatai.py image "提示词" [选项]        生图并保存到本地（--image 参考图 = 图生图）
     nycatai.py result <任务号> [...]        继续等还没出图的任务
     nycatai.py video "提示词" [选项]        生视频并保存到本地（--dry-run 只估价不提交）
     nycatai.py video-result <任务号> [...]  继续等还没出片的视频任务
@@ -20,6 +20,7 @@
 """
 
 import argparse
+import base64
 import getpass
 import http.client
 import json
@@ -39,7 +40,7 @@ import urllib.request
 import uuid
 import webbrowser
 
-VERSION = '0.3.1'
+VERSION = '0.4.0'
 DEFAULT_BASE = 'https://api.nycatai.com'
 PORTAL = 'https://nycatai.com'
 DEFAULT_MODEL = 'gpt-image-2.6-flare-1k'
@@ -57,6 +58,8 @@ DEFAULT_VIDEO_SECONDS = 5
 DEFAULT_VIDEO_RATIO = '16:9'
 VIDEO_POLL_INTERVAL = 15  # 文档建议轮询间隔不低于 15 秒
 ASSET_LIMIT = 20 * 1024 * 1024  # 参考图上传上限 20 MB
+# 带参考图 / 首帧时网关要求显式关锁脸的型号前缀（不传会 400）；另外以视频目录 caps.lock_face.allowed 为 false 的型号补充
+NO_LOCK_FACE_PREFIXES = ('wan-3.0-', 'kling-4.0-', 'seedance-2.0-tj')
 
 # 对话：默认分组和各分组的默认型号（与门户一键接入一致）；其他分组要用 --model 指定
 DEFAULT_CHAT_GROUP = 'codex'
@@ -506,21 +509,117 @@ def download(url, folder, stem):
     return path
 
 
-def report_images(urls, out_dir, tag):
+def sniff_ext(data):
+    """按文件头认图片格式，认不出返回 None。"""
+    if data.startswith(b'\x89PNG\r\n\x1a\n'):
+        return '.png'
+    if data.startswith(b'\xff\xd8\xff'):
+        return '.jpg'
+    if data.startswith(b'RIFF') and data[8:12] == b'WEBP':
+        return '.webp'
+    if data.startswith(b'GIF8'):
+        return '.gif'
+    return None
+
+
+def save_b64(b64, folder, stem):
+    """保存 b64_json 返回的图片，成功返回本地路径。"""
+    if b64.startswith('data:'):
+        b64 = b64.split(',', 1)[-1]
+    try:
+        data = base64.b64decode(b64)
+    except ValueError:
+        return None
+    if not data:
+        return None
+    folder.mkdir(parents=True, exist_ok=True)
+    path = unique_path(folder, stem, sniff_ext(data) or '.png')
+    path.write_bytes(data)
+    return path
+
+
+def image_items(data):
+    """从返回的 data 数组取图片：有 url 用 url，没有就用 b64_json（有的型号默认只回 base64）。"""
+    items = []
+    for x in data if isinstance(data, list) else []:
+        if not isinstance(x, dict):
+            continue
+        if x.get('url'):
+            items.append(('url', str(x['url'])))
+        elif x.get('b64_json'):
+            items.append(('b64', str(x['b64_json'])))
+    return items
+
+
+def report_images(items, out_dir, tag):
     folder = pathlib.Path(out_dir).expanduser()
     stamp = time.strftime('%Y%m%d-%H%M%S')
-    for i, url in enumerate(urls, 1):
-        stem = f'nycatai-{stamp}' + (f'-{tag}' if tag else '') + (f'-{i}' if len(urls) > 1 else '')
-        path = download(url, folder, stem)
+    for i, (kind, value) in enumerate(items, 1):
+        stem = f'nycatai-{stamp}' + (f'-{tag}' if tag else '') + (f'-{i}' if len(items) > 1 else '')
+        if kind == 'b64':
+            path = save_b64(value, folder, stem)
+            say(f'已保存：{path.resolve()}' if path else '返回的图片数据解不开，没能保存。')
+            continue
+        path = download(value, folder, stem)
         if path:
             say(f'已保存：{path.resolve()}')
         else:
             say('图片下载失败，可以用浏览器打开下面的链接保存。')
-        say(f'图片链接（约 2 小时后失效）：{url}')
+        say(f'图片链接（约 2 小时后失效）：{value}')
 
 
-def submit_async(key, body):
-    r = api('POST', '/image/v1/images/async/generations', key, body, timeout=60)
+def load_image_input(item, index):
+    """图生图的参考图：本地 png / jpg / webp 或 https 链接（脚本先下载）。返回 (文件名, MIME, 内容)。"""
+    item = item.strip()
+    if item.startswith('http://'):
+        raise UsageError('参考图链接要用 https 地址，或者给本地文件路径。')
+    if item.startswith('https://'):
+        req = urllib.request.Request(item, headers={'User-Agent': 'nycatai-skill/' + VERSION})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp:
+                data = resp.read(ASSET_LIMIT + 1)
+        except (urllib.error.URLError, OSError, http.client.HTTPException) as e:
+            debug(f'下载参考图失败 {e!r}')
+            raise UsageError(f'参考图下载失败：{item}')
+        label = item
+    else:
+        path = pathlib.Path(item).expanduser()
+        if not path.is_file():
+            raise UsageError(f'找不到图片文件：{item}')
+        try:
+            if path.stat().st_size > ASSET_LIMIT:
+                raise UsageError(f'{path.name} 超过 20 MB。')
+            data = path.read_bytes()
+        except OSError:
+            raise UsageError(f'读不了文件：{path}')
+        label = path.name
+    if len(data) > ASSET_LIMIT:
+        raise UsageError(f'{label} 超过 20 MB。')
+    ext = sniff_ext(data)
+    if ext not in ('.png', '.jpg', '.webp'):
+        raise UsageError(f'{label} 不是 png / jpg / webp 图片。')
+    return f'image{index}{ext}', UPLOAD_TYPES[ext], data
+
+
+def multipart(fields, files):
+    """fields: [(名, 值)]；files: [(字段名, (文件名, MIME, 内容))]。返回 (请求体, Content-Type)。"""
+    boundary = 'nycatai' + uuid.uuid4().hex
+    parts = []
+    for name, value in fields:
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"\r\n\r\n'.encode('ascii')
+                     + str(value).encode('utf-8') + b'\r\n')
+    for name, (filename, mime, data) in files:
+        parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{name}"; filename="{filename}"\r\n'
+                     f'Content-Type: {mime}\r\n\r\n'.encode('ascii') + data + b'\r\n')
+    parts.append(f'--{boundary}--\r\n'.encode('ascii'))
+    return b''.join(parts), 'multipart/form-data; boundary=' + boundary
+
+
+def submit_async(key, body, form=None):
+    if form:
+        r = api('POST', '/image/v1/images/async/edits', key, raw=form[0], content_type=form[1], timeout=120)
+    else:
+        r = api('POST', '/image/v1/images/async/generations', key, body, timeout=60)
     tid = None
     if isinstance(r, dict):
         tid = r.get('task_id')
@@ -559,9 +658,9 @@ def wait_tasks(key, task_ids, out_dir, wait):
             d = d if isinstance(d, dict) else {}
             status = str(d.get('status') or '').lower()
             if status == 'succeeded':
-                urls = [x.get('url') for x in (d.get('data') or []) if isinstance(x, dict) and x.get('url')]
-                if urls:
-                    report_images(urls, out_dir, str(task_ids.index(tid) + 1) if len(task_ids) > 1 else '')
+                items = image_items(d.get('data'))
+                if items:
+                    report_images(items, out_dir, str(task_ids.index(tid) + 1) if len(task_ids) > 1 else '')
                 else:
                     say(f'任务 {tid} 显示完成，但没有返回图片。')
                     failed += 1
@@ -593,31 +692,49 @@ def cmd_image(args):
     if not 1 <= args.n <= 4:
         say('张数只能是 1 到 4。')
         return EXIT_ERR
-    body = {'model': args.model, 'prompt': prompt, 'size': args.size}
+    body = {'model': args.model, 'prompt': prompt, 'size': args.size or DEFAULT_SIZE}
+
+    # 图生图：参考图走 multipart 的 /images/edits；没给 --size 时输出比例跟随参考图
+    files = []
+    if args.image:
+        try:
+            files = [('image', load_image_input(x, i)) for i, x in enumerate(args.image, 1)]
+        except UsageError as e:
+            say(str(e))
+            return EXIT_ERR
+        fields = [('model', args.model), ('prompt', prompt)]
+        if args.size:
+            fields.append(('size', args.size))
+        say(f'图生图：带 {len(files)} 张参考图' + ('。' if args.size else '，没指定 --size，输出比例跟随参考图。'))
 
     if args.sync:
-        body.update({'n': args.n, 'response_format': 'url'})
         say(f'正在生成 {args.n} 张（同步，可能要一两分钟）……')
         try:
-            r = api('POST', '/image/v1/images/generations', key, body, timeout=300)
+            if files:
+                raw, ctype = multipart(fields + [('n', args.n), ('response_format', 'url')], files)
+                r = api('POST', '/image/v1/images/edits', key, raw=raw, content_type=ctype, timeout=300)
+            else:
+                body.update({'n': args.n, 'response_format': 'url'})
+                r = api('POST', '/image/v1/images/generations', key, body, timeout=300)
         except (ApiError, NetError) as e:
             say('生成失败：' + friendly(e))
             if isinstance(e, NetError):
                 say('注意：网络中断时可能已经出图并扣费，先到用量页核对再决定是否重试。')
             return EXIT_ERR
-        urls = [x.get('url') for x in (r.get('data') or []) if isinstance(x, dict) and x.get('url')]
-        if not urls:
-            say('返回里没有图片链接。')
+        items = image_items(r.get('data') if isinstance(r, dict) else None)
+        if not items:
+            say('返回里没有图片。')
             return EXIT_ERR
-        report_images(urls, args.out, '')
+        report_images(items, args.out, '')
         return EXIT_OK
 
     # 异步：一个任务出一张，多张就提交多个任务
     body['n'] = 1
+    form = multipart(fields + [('n', 1)], files) if files else None
     task_ids = []
     for i in range(args.n):
         try:
-            task_ids.append(submit_async(key, body))
+            task_ids.append(submit_async(key, body, form))
         except (ApiError, NetError) as e:
             say(f'第 {i + 1} 张提交失败：' + friendly(e))
             if isinstance(e, ApiError) and e.status in (400, 404, 422) and not task_ids:
@@ -799,6 +916,32 @@ def media_url(key, item):
     return upload_asset(key, path)
 
 
+def video_catalog_url():
+    # 本机测试（NYCATAI_BASE_URL 指向本机）时从测试服务取目录，线上从门户取
+    parsed = urllib.parse.urlparse(base_url())
+    if parsed.hostname in ('localhost', '127.0.0.1', '::1'):
+        return base_url() + '/video-catalog.json'
+    return f'{PORTAL}/video-catalog.json'
+
+
+def lock_face_must_be_off(model):
+    """带参考图 / 首帧时，这个型号是否必须显式传 lock_face: false。"""
+    if model.startswith(NO_LOCK_FACE_PREFIXES):
+        return True
+    req = urllib.request.Request(video_catalog_url(), headers={'User-Agent': 'nycatai-skill/' + VERSION})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            cat = json.loads(resp.read().decode('utf-8'))
+    except (urllib.error.URLError, OSError, http.client.HTTPException, ValueError) as e:
+        debug(f'取视频目录失败 {e!r}')
+        return False
+    for s in cat.get('skus') or [] if isinstance(cat, dict) else []:
+        if isinstance(s, dict) and s.get('model') == model:
+            lf = (s.get('caps') or {}).get('lock_face')
+            return isinstance(lf, dict) and lf.get('allowed') is False
+    return False
+
+
 def save_video(key, tid, out_dir):
     """下载成片。接口跳转到别的地址时不带密钥。成功返回本地路径。"""
     url = base_url() + '/video/v1/videos/' + urllib.parse.quote(tid, safe='') + '/content'
@@ -955,6 +1098,9 @@ def cmd_video(args):
     except (ApiError, NetError) as e:
         say('参考图上传失败：' + friendly(e))
         return EXIT_ERR
+    if (args.image or args.first_frame) and 'lock_face' not in extra and lock_face_must_be_off(args.model):
+        extra['lock_face'] = False
+        say(f'{args.model} 带参考图时要显式关掉锁脸，已自动加上 lock_face: false（不加会报参数错误）。')
     body.update(extra)
 
     say(f'正在提交视频任务（{args.model}，{args.seconds} 秒' + (f'，预计扣费 {estimate}' if estimate else '') + '）……')
@@ -1177,7 +1323,9 @@ def main(argv=None):
     pi = sub.add_parser('image', help='生图并保存到本地')
     pi.add_argument('prompt', help='提示词')
     pi.add_argument('--model', default=DEFAULT_MODEL, help=f'型号，默认 {DEFAULT_MODEL}')
-    pi.add_argument('--size', default=DEFAULT_SIZE, help='尺寸，决定比例：1024x1024 方图、1536x1024 横图、1024x1536 竖图')
+    pi.add_argument('--size', help=f'尺寸（宽x高），不写时文生图用 {DEFAULT_SIZE}、图生图跟随参考图比例；'
+                    '默认型号只出 1:1 / 3:2（1536x1024）/ 2:3（1024x1536），其他比例换型号（models --group image）')
+    pi.add_argument('--image', action='append', help='参考图（图生图 / 垫图改图）：本地 png/jpg/webp 路径或 https 链接，可写多次')
     pi.add_argument('--n', type=int, default=1, help='张数 1–4，默认 1（按张计费）')
     pi.add_argument('--out', default='nycatai-images', help='保存目录，默认 ./nycatai-images')
     pi.add_argument('--wait', type=int, default=DEFAULT_WAIT, help=f'最多等多少秒，默认 {DEFAULT_WAIT}')

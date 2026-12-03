@@ -2,6 +2,7 @@
 
 用法：python -I tests/test_mock.py（在 nycatai-skill 目录下）
 """
+import base64
 import http.server
 import json
 import os
@@ -15,7 +16,7 @@ import time
 sys.stdout.reconfigure(encoding='utf-8')
 SCRIPT = sys.argv[1] if len(sys.argv) > 1 else str(pathlib.Path(__file__).resolve().parent.parent / 'skills' / 'nycatai' / 'scripts' / 'nycatai.py')
 PNG = bytes.fromhex('89504e470d0a1a0a') + b'fake-png'
-state = {'polls': {}, 'evil': 0, 'auth_seen_on_img': 0, 'video_bodies': [], 'uploads': 0, 'chat_bodies': []}
+state = {'polls': {}, 'evil': 0, 'auth_seen_on_img': 0, 'video_bodies': [], 'uploads': 0, 'chat_bodies': [], 'edit_forms': [], 'catalog_hits': 0}
 MP4 = b'\x00\x00\x00\x18ftypmp42fake-mp4'
 PRICING = {
     'success': True,
@@ -36,11 +37,17 @@ PRICING = {
         {'model_name': 'minimax-h3-768p-lite', 'quota_type': 1, 'model_price': 0.065, 'enable_groups': ['video'], 'supported_endpoint_types': ['openai-video'], 'billing_unit': 'second'},
         {'model_name': 'sd-2.0-720p', 'quota_type': 1, 'model_price': 0.28, 'enable_groups': ['video'], 'supported_endpoint_types': ['openai-video'], 'billing_unit': 'second'},
         {'model_name': 'seedance-2.0-tj1', 'quota_type': 1, 'model_price': 1.1, 'enable_groups': ['video'], 'supported_endpoint_types': ['openai-video'], 'billing_unit': 'call'},
+        {'model_name': 'wan-3.0-720p', 'quota_type': 1, 'model_price': 0.5, 'enable_groups': ['video'], 'supported_endpoint_types': ['openai-video'], 'billing_unit': 'second'},
         {'model_name': 'sd-2.0-720p-pro', 'quota_type': 0, 'model_ratio': 17.02, 'enable_groups': ['video'], 'supported_endpoint_types': ['openai-video'], 'billing_unit': 'token'},
         {'model_name': 'qa-fake', 'quota_type': 0, 'model_ratio': 1, 'enable_groups': ['qa'], 'supported_endpoint_types': ['openai']},
     ],
 }
 PORT = 0
+VIDEO_CATALOG = {'skus': [
+    {'model': 'sd-2.0-720p', 'caps': {'lock_face': {'allowed': None, 'default_with_images': True}}},
+    {'model': 'sd-2.0-720p-pro', 'caps': {'lock_face': {'allowed': False, 'default_with_images': False}}},
+    {'model': 'minimax-h3-768p-lite', 'caps': {'lock_face': {'allowed': False, 'default_with_images': False}}},
+]}
 
 
 class H(http.server.BaseHTTPRequestHandler):
@@ -67,6 +74,9 @@ class H(http.server.BaseHTTPRequestHandler):
         if p == '/evil':
             state['evil'] += 1
             return self._json(200, {})
+        if p == '/video-catalog.json':
+            state['catalog_hits'] += 1
+            return self._json(200, VIDEO_CATALOG)
         if p == '/api/pricing':
             if a:
                 state['auth_seen_on_img'] += 1
@@ -143,6 +153,18 @@ class H(http.server.BaseHTTPRequestHandler):
             assert b'name="file"; filename="image.png"' in raw and b'fake-png' in raw, raw[:200]
             state['uploads'] += 1
             return self._json(200, {'id': 'asset1', 'url': 'https://api.nycatai.com/v1/assets/asset1/content'})
+        if self.path in ('/image/v1/images/edits', '/image/v1/images/async/edits'):
+            if a != 'Bearer sk-good':
+                return self._json(401, {'error': {'message': 'invalid token'}})
+            ctype = self.headers.get('Content-Type', '')
+            assert ctype.startswith('multipart/form-data; boundary='), ctype
+            form = {'images': raw.count(b'name="image"; filename="image'), 'size': b'name="size"' in raw,
+                    'rf_url': b'name="response_format"\r\n\r\nurl' in raw, 'prompt': '换背景'.encode('utf-8') in raw,
+                    'async': 'async' in self.path}
+            state['edit_forms'].append(form)
+            if form['async']:
+                return self._json(200, {'status': 'queued', 'task_id': f'task_edit_{time.time_ns() % 10**9}'})
+            return self._json(200, {'created': 1, 'data': [{'b64_json': base64.b64encode(PNG).decode('ascii')}]})
         body = json.loads(raw)
         if a == 'Bearer sk-poor':
             return self._json(403, {'error': {'message': '用户额度不足, 剩余额度: ¥0.01', 'type': 'new_api_error', 'code': 'insufficient_user_quota'}})
@@ -192,6 +214,8 @@ class H(http.server.BaseHTTPRequestHandler):
             ])
         if self.path == '/image/v1/images/generations':
             assert body.get('response_format') == 'url', body
+            if body.get('model') == 'seedream-5.5-lite':  # 这类型号不管 response_format，只回 base64
+                return self._json(200, {'created': 1, 'data': [{'b64_json': base64.b64encode(PNG).decode('ascii')}]})
             return self._json(200, {'created': 1, 'data': [{'url': f'http://127.0.0.1:{PORT}/img/sync{i}.png'} for i in range(body.get('n', 1))]})
         return self._json(404, {'error': {'message': 'not found'}})
 
@@ -206,6 +230,7 @@ threading.Thread(target=srv.serve_forever, daemon=True).start()
 home = tempfile.mkdtemp(prefix='nycatai-home-')
 work = tempfile.mkdtemp(prefix='nycatai-work-')
 pathlib.Path(work, 'face.png').write_bytes(PNG)
+pathlib.Path(work, 'notimg.png').write_bytes(b'hello, not an image')
 base_env = {k: v for k, v in os.environ.items() if k not in ('NYCATAI_API_KEY', 'PYTHONIOENCODING')}
 base_env.update({'HOME': home, 'USERPROFILE': home, 'NYCATAI_BASE_URL': f'http://127.0.0.1:{PORT}'})
 
@@ -247,7 +272,20 @@ run('check 读文件', ['check'], expect=0, must=['密钥可用', '¥3.80', '到
 run('image 异步成功', ['image', '橘猫程序员'], expect=0, must=['已提交', '已保存', '.webp', '约 2 小时后失效'])
 run('image 两张', ['image', '两只猫', '--n', '2'], expect=0, must=['已保存'])
 run('image 同步', ['image', '同步猫', '--sync', '--n', '2'], expect=0, must=['已保存', 'sync1.png'])
-out = run('image 慢任务退出码 3', ['image', 'slow', '--wait', '3'], expect=3, must=['result task_slow', '不要重新提交'])
+out = run('image 同步 b64_json 也能保存', ['image', '海边', '--sync', '--model', 'seedream-5.5-lite', '--out', 'b64'], expect=0,
+    must=['已保存'], must_not=['没有图片', '约 2 小时后失效'])
+assert any(f.suffix == '.png' and f.read_bytes() == PNG for f in pathlib.Path(work, 'b64').iterdir())
+run('图生图 同步两张参考图', ['image', '换背景', '--sync', '--image', 'face.png', '--image', 'face.png'], expect=0,
+    must=['图生图', '跟随参考图', '已保存'])
+ef = state['edit_forms'][-1]
+assert ef == {'images': 2, 'size': False, 'rf_url': True, 'prompt': True, 'async': False}, ef
+run('图生图 异步带尺寸', ['image', '换背景', '--image', 'face.png', '--size', '1536x1024'], expect=0, must=['已提交', '已保存'])
+ef = state['edit_forms'][-1]
+assert ef['async'] and ef['size'] and ef['images'] == 1, ef
+run('图生图 参考图不收 http', ['image', 'x', '--image', 'http://example.com/a.png'], expect=1, must=['https'])
+run('图生图 参考图不是图片', ['image', 'x', '--image', 'notimg.png'], expect=1, must=['不是 png'])
+run('图生图 参考图找不到', ['image', 'x', '--image', 'nofile.png'], expect=1, must=['找不到'])
+run('image 慢任务退出码 3', ['image', 'slow', '--wait', '3'], expect=3, must=['result task_slow', '不要重新提交'])
 run('image 失败不透传原文', ['image', 'fail'], expect=1, must=['费用自动退还', '内容未通过审核'], must_not=['channel', 'upstream'])
 run('image 参数错放行文档提示', ['image', 'bad'], expect=1, must=['该型号不支持 21:9'])
 run('image 无可用资源不透传', ['image', 'internal'], expect=1, must=['该型号暂时不可用'], must_not=['channel', 'upstream', 'relay'])
@@ -308,6 +346,21 @@ assert vb['reference_image_urls'] == ['https://api.nycatai.com/v1/assets/asset1/
 assert state['uploads'] == 1
 run('video 首帧', ['video', '动起来', '--first-frame', 'face.png'], expect=0, must=['已保存'])
 assert state['video_bodies'][-1]['first_frame_url'].startswith('https://api.nycatai.com/v1/assets/')
+assert state['video_bodies'][-1]['lock_face'] is False  # 目录里 minimax 不支持锁脸
+run('video wan 带图自动关锁脸', ['video', '人物挥手', '--model', 'wan-3.0-720p', '--image', 'face.png'], expect=0,
+    must=['自动加上 lock_face: false', '已保存'])
+assert state['video_bodies'][-1]['lock_face'] is False
+hits = state['catalog_hits']
+run('video wan 显式 lock_face 不改', ['video', '人物挥手', '--model', 'wan-3.0-720p', '--image', 'face.png', '--extra', '{"lock_face": true}'],
+    expect=0, must_not=['自动加上'])
+assert state['video_bodies'][-1]['lock_face'] is True and state['catalog_hits'] == hits
+run('video 目录标不支持锁脸的也补', ['video', '人物挥手', '--model', 'sd-2.0-720p-pro', '--image', 'face.png'], expect=0,
+    must=['自动加上 lock_face: false'])
+assert state['video_bodies'][-1]['lock_face'] is False
+run('video 支持锁脸的型号带图不加', ['video', '人物挥手', '--model', 'sd-2.0-720p', '--image', 'face.png'], expect=0, must_not=['自动加上'])
+assert 'lock_face' not in state['video_bodies'][-1]
+run('video 不带图不加', ['video', '风景', '--model', 'wan-3.0-720p'], expect=0, must_not=['自动加上'])
+assert 'lock_face' not in state['video_bodies'][-1]
 run('video 参考图不收 http', ['video', 'x', '--image', 'http://example.com/a.png'], expect=1, must=['https'])
 run('video 参考图找不到', ['video', 'x', '--image', 'nofile.png'], expect=1, must=['找不到'])
 run('video extra 不是对象', ['video', 'x', '--extra', '[1]'], expect=1, must=['JSON 对象'])
